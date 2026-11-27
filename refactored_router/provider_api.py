@@ -5,6 +5,7 @@ import httpx
 import json
 from typing import Tuple, Any
 from fastapi.responses import StreamingResponse, JSONResponse
+from .settings import config
 from .schema import CallRecord
 from .stats import provider_stats_service
 from .rotation import rotation_service
@@ -12,6 +13,16 @@ from .ui import dashboard
 
 # 探测配置
 HEALTH_CHECK_PROMPT = [{"role": "user", "content": "hi"}]
+
+
+def _should_inject_model(payload: dict) -> bool:
+    """判断是否把请求的 model 替换为配置的 model_id。
+
+    仅当客户端未指定模型、或使用了路由别名时注入；客户端传了真实模型名
+    （含配置中不存在的新模型）时原样透传，实现透明代理。
+    """
+    req_model = payload.get("model")
+    return not req_model or req_model == config.ROUTER_ALIAS
 
 
 class ProviderAPIClient:
@@ -36,7 +47,10 @@ class ProviderAPIClient:
         provider_name = provider["name"]
 
         current_payload = payload.copy()
-        current_payload["model"] = provider["model_id"]
+        if _should_inject_model(payload):
+            # 客户端未指定模型（或用了路由别名）时，注入配置的 model_id；
+            # 客户端传了真实模型名则原样透传，路由只负责挑正确的 key
+            current_payload["model"] = provider["model_id"]
 
         start_time = time.time()
         client = httpx.AsyncClient(timeout=60.0)

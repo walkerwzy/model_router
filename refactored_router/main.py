@@ -5,6 +5,7 @@ import time
 import uvicorn
 import asyncio
 from contextlib import asynccontextmanager
+from typing import Optional
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -28,6 +29,20 @@ def _provider_available(provider: dict) -> bool:
     if not os.getenv(provider["api_key_env"]):
         return False
     return provider_stats_service.is_available(provider["name"])
+
+
+def _rotation_start(providers: list, n: int) -> Optional[int]:
+    """轮换游标：跳过当前不可用的配置，返回可用起始下标；全部不可用返回 None"""
+    moved = 0
+    while moved < n and not _provider_available(
+        providers[rotation_service.cursor % n]
+    ):
+        rotation_service.advance()
+        moved += 1
+    if moved >= n:
+        dashboard.log_error("No providers available!")
+        return None
+    return rotation_service.cursor % n
 
 
 async def run_provider_health_checks():
@@ -90,18 +105,36 @@ async def list_models(request: Request):
         raise HTTPException(status_code=401, detail="Invalid or missing token")
 
     now = int(time.time())
-    return {
-        "object": "list",
-        "data": [
+    # 从 providers.json 提取真实模型 ID（去重，保持配置顺序），并保留路由别名，
+    # 方便客户端发现可切换的模型
+    model_ids = []
+    seen = set()
+    for p in config.PROVIDERS:
+        mid = p.get("model_id")
+        if mid and mid not in seen:
+            seen.add(mid)
+            model_ids.append(mid)
+
+    data = [
+        {
+            "id": config.ROUTER_ALIAS,
+            "object": "model",
+            "created": now,
+            "owned_by": "provider-router",
+            "name": config.ROUTER_ALIAS,
+        }
+    ]
+    for mid in model_ids:
+        data.append(
             {
-                "id": config.ROUTER_ALIAS,
+                "id": mid,
                 "object": "model",
                 "created": now,
                 "owned_by": "provider-router",
-                "name": config.ROUTER_ALIAS,
+                "name": mid,
             }
-        ],
-    }
+        )
+    return {"object": "list", "data": data}
 
 
 @app.get("/health")
@@ -146,25 +179,22 @@ async def chat_completions(request: Request):
             raise HTTPException(status_code=503, detail="没有提供商配置")
 
         if req_model == config.ROUTER_ALIAS:
-            # 轮换游标：当前值日提供商不可用时让出本轮，移到下一个可用者
-            moved = 0
-            while moved < n and not _provider_available(
-                providers[rotation_service.cursor % n]
-            ):
-                rotation_service.advance()
-                moved += 1
-            if moved >= n:
-                dashboard.log_error("No providers available!")
+            # 路由别名：客户端不指定模型，路由注入配置的 model_id，走轮换游标
+            start = _rotation_start(providers, n)
+            if start is None:
                 raise HTTPException(status_code=503, detail="没有可用的提供商")
-            start = rotation_service.cursor % n
         else:
-            # 直接指定某提供商的 model_id：从该配置开始尝试（不移动游标）
+            # 直接指定某条配置的 model_id：从该配置开始尝试（不移动游标）
             start = next(
                 (i for i, p in enumerate(providers) if p["model_id"] == req_model),
                 None,
             )
             if start is None:
-                raise HTTPException(status_code=502, detail="路由失败: No providers tried")
+                # 请求的是配置中没有的新模型：透明代理——保留客户端模型名，
+                # 回落到轮换游标，由路由挑一个可用的 key 转发
+                start = _rotation_start(providers, n)
+                if start is None:
+                    raise HTTPException(status_code=503, detail="没有可用的提供商")
 
         last_error = "No providers tried"
 
